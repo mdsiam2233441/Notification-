@@ -1,5 +1,6 @@
 """New release notification bot.
-Run: pip install "python-telegram-bot[job-queue]>=22.7"
+Run: pip install "python-telegram-bot[job-queue]>=22.7" playwright
+     playwright install chromium
 Token and admin ID: in the box below, or the BOT_TOKEN and ADMIN_ID variables
 """
 import asyncio
@@ -21,8 +22,8 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 # ================= PUT YOUR DETAILS HERE =================
-MY_BOT_TOKEN = "9145349493:AAGnglFoP1lndoCCWjauxdVwlEphM23bBlk"   # token from BotFather, inside the quotes
-MY_ADMIN_ID = 1679134039     # replace 0 with your Telegram ID (numbers only)
+MY_BOT_TOKEN = ""   # token from BotFather, inside the quotes
+MY_ADMIN_ID = 0     # replace 0 with your Telegram ID (numbers only)
 # =========================================================
 
 # BOT_TOKEN and ADMIN_ID variables on the host take priority
@@ -37,6 +38,10 @@ db.execute("CREATE TABLE IF NOT EXISTS releases (link TEXT PRIMARY KEY, title TE
 db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY)")
 db.execute("CREATE TABLE IF NOT EXISTS sources "
            "(id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT UNIQUE, ott TEXT, lang TEXT)")
+try:
+    db.execute("ALTER TABLE sources ADD COLUMN serial TEXT DEFAULT ''")
+except sqlite3.OperationalError:
+    pass  # column already exists
 db.commit()
 
 MAX_SEND = 20    # max notifications per source per check (the rest go next time)
@@ -105,8 +110,8 @@ async def api_links(client):
 
 async def panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keys = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Add Link", callback_data="add", style="success"),
-         InlineKeyboardButton("📋 Link List", callback_data="list", style="primary")],
+        [InlineKeyboardButton("➕ Add Serial", callback_data="add", style="success"),
+         InlineKeyboardButton("📋 Serial List", callback_data="list", style="primary")],
         [InlineKeyboardButton("🔑 API Token", callback_data="api", style="primary")],
         [InlineKeyboardButton("👤 API Login", callback_data="login", style="success")],
         [InlineKeyboardButton("📊 Status", callback_data="status", style="primary"),
@@ -133,7 +138,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(text, reply_markup=keys)
         return
     if q.data == "add":
-        text = "Send: LINK | OTT name | Language\nExample: https://example.com/serials | ZEE5 | Hindi"
+        text = "Send: Serial name | serial link\nExample: Anupamaa | https://example.com/serials/anupamaa"
     elif q.data == "api":
         text = "Send: API_URL TOKEN"
     elif q.data == "login":
@@ -222,8 +227,47 @@ def page_links(page, base):
     return list(dict.fromkeys(u for u in links if urlparse(u).hostname == host))
 
 
-async def source_links(client, url):
-    """Get links from a sitemap, RSS/Atom or a normal web page"""
+async def render(url):
+    """Load a JavaScript page in a headless browser and return its HTML"""
+    try:
+        from playwright.async_api import Error, async_playwright
+    except ImportError:
+        print("Playwright is not installed")
+        return ""
+    try:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            page = await browser.new_page()
+            try:
+                await page.goto(url, wait_until="networkidle", timeout=45000)
+            except Error as e:
+                print(url, e)  # some pages never go idle; use what has loaded
+            await page.wait_for_timeout(2000)
+            content = await page.content()
+            await browser.close()
+            return content
+    except Error as e:
+        print(url, e)
+        return ""
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]", "", unquote(text).lower())
+
+
+def episode_links(page, base, serial):
+    """Links on a serial page that belong to this serial"""
+    path = urlparse(base).path.rstrip("/")
+    name = slug(serial)
+    links = [u for u in page_links(page, base) if urlparse(u).path.rstrip("/") != path]
+    own = [u for u in links
+           if (path and urlparse(u).path.startswith(path + "/"))
+           or (name and name in slug(urlparse(u).path))]
+    return own or [u for u in links if EPISODE.search(urlparse(u).path)]
+
+
+async def source_links(client, url, serial=""):
+    """Get links from a sitemap, RSS/Atom or a serial page"""
     r = await client.get(url)
     r.raise_for_status()
     head = r.content.lstrip()[:500].lower()
@@ -236,28 +280,10 @@ async def source_links(client, url):
         return await fetch_links(client, url)
 
     base = str(r.url)
-    path = urlparse(base).path.rstrip("/")
-
-    def wanted(link):
-        p = urlparse(link).path.rstrip("/")
-        if p == path:
-            return False
-        under = bool(path) and p.startswith(path + "/")
-        return under or bool(CONTENT.search(p) or EPISODE.search(p))
-
-    first = [u for u in page_links(r.text, base) if wanted(u)]
-    found = list(first)
-    # episode links inside each serial page
-    for link in [u for u in first if not EPISODE.search(urlparse(u).path)][:MAX_PAGES]:
-        try:
-            page = await client.get(link)
-            page.raise_for_status()
-        except httpx.HTTPError:
-            continue
-        found += [u for u in page_links(page.text, str(page.url))
-                  if EPISODE.search(urlparse(u).path)]
-        await asyncio.sleep(0.3)
-    return list(dict.fromkeys(found))
+    links = episode_links(r.text, base, serial)
+    if not links:  # the page is probably built by JavaScript
+        links = episode_links(await render(base), base, serial)
+    return links
 
 
 def json_ld(page):
@@ -383,7 +409,7 @@ def order(entry):
             int(info["episode"]) if info["episode"].isdigit() else 0)
 
 
-async def process(bot, client, key, links, ott, lang, titles, sid=None):
+async def process(bot, client, key, links, ott, lang, titles, sid=None, serial=""):
     """Find new links and send them by serial, season, episode"""
     if not links:
         return "No links found."
@@ -403,7 +429,10 @@ async def process(bot, client, key, links, ott, lang, titles, sid=None):
         except httpx.HTTPError as e:
             print(link, e)  # will retry on the next check
             continue
+        if sid is not None and not (meta(page, "title") and meta(page, "image")):
+            page = await render(link) or page
         info = details(page, link, ott, lang, titles.get(link, ""))
+        info["serial"] = serial or info["serial"]
         if sid is None:
             info["image"] = API_IMAGES.get(link) or info["image"]
         batch.append((link, info))
@@ -418,62 +447,47 @@ async def check_site(bot):
     report = []
     headers = {"User-Agent": "Mozilla/5.0 (NotificationBot)"}
     async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as client:
-        jobs = [(None, "seeded", None, "AVR Cinemax", "")]
-        jobs += [(url, f"seeded:{i}", i, ott, lang) for i, url, ott, lang
-                 in db.execute("SELECT id, url, ott, lang FROM sources").fetchall()]
-        for url, key, sid, ott, lang in jobs:
-            name = f"#{sid} {ott}" if sid else "Main site"
+        jobs = [(None, "seeded", None, "AVR Cinemax", "", "")]
+        jobs += [(url, f"seeded:{i}", i, ott, lang, serial or "") for i, url, ott, lang, serial
+                 in db.execute("SELECT id, url, ott, lang, serial FROM sources").fetchall()]
+        for url, key, sid, ott, lang, serial in jobs:
+            name = f"#{sid} {serial or ott}" if sid else "Main site"
             try:
                 titles = {}
                 if url:
-                    links = await source_links(client, url)
+                    links = await source_links(client, url, serial)
                 elif get("token"):
                     titles = await api_links(client)
                     links = list(titles)
                 else:
                     links = await fetch_links(client, SITEMAP)
-                report.append(f"{name}: {await process(bot, client, key, links, ott, lang, titles, sid)}")
+                report.append(f"{name}: {await process(bot, client, key, links, ott, lang, titles, sid, serial)}")
             except (httpx.HTTPError, httpx.InvalidURL, ET.ParseError, ValueError, KeyError, TypeError) as e:
                 report.append(f"{name}: check failed ({e})"[:300])
     return "\n".join(report)[:4000]
 
 
 def add_source(text):
-    """Format: LINK | OTT name | Language"""
-    url, ott, lang = ([p.strip() for p in text.split("|")] + ["", ""])[:3]
+    """Format: Serial name | LINK | OTT (optional) | Language (optional)"""
+    serial, url, ott, lang = ([p.strip() for p in text.split("|")] + ["", "", ""])[:4]
     u = urlparse(url)
-    if u.scheme != "https" or not u.hostname or " " in url:
-        return "❌ Send a valid link starting with https://"
+    if not serial or u.scheme != "https" or not u.hostname or " " in url:
+        return "❌ Send: Serial name | https://serial-link"
     ott = ott or u.hostname.removeprefix("www.")
-    cur = db.execute("INSERT OR IGNORE INTO sources (url, ott, lang) VALUES (?, ?, ?)", (url, ott, lang))
+    cur = db.execute("INSERT OR IGNORE INTO sources (url, ott, lang, serial) VALUES (?, ?, ?, ?)",
+                     (url, ott, lang, serial))
     db.commit()
     if not cur.rowcount:
         return "This link is already added."
-    return "✅ Link added. Send /check now so old episodes get saved."
+    return "✅ Serial added. Send /check now so old episodes get saved."
 
 
 def source_list():
-    rows = db.execute("SELECT id, url, ott FROM sources").fetchall()
-    text = "\n".join(f"#{i} {ott}\n{url}" for i, url, ott in rows)[:4000] or "No links added."
-    keys = [[InlineKeyboardButton(f"🗑 Delete #{i} {ott}"[:60], callback_data=f"del:{i}", style="danger")]
-            for i, url, ott in rows]
+    rows = db.execute("SELECT id, url, COALESCE(NULLIF(serial, ''), ott) FROM sources").fetchall()
+    text = "\n".join(f"#{i} {name}\n{url}" for i, url, name in rows)[:4000] or "No serials added."
+    keys = [[InlineKeyboardButton(f"🗑 Delete #{i} {name}"[:60], callback_data=f"del:{i}", style="danger")]
+            for i, url, name in rows]
     return text, InlineKeyboardMarkup(keys)
-
-
-lock = asyncio.Lock()
-
-
-async def run_check(bot):
-    async with lock:
-        return await check_site(bot)
-
-
-async def job(context: ContextTypes.DEFAULT_TYPE):
-    print(await run_check(context.bot))
-
-
-async def check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(await run_check(context.bot))
 
 
 async def add(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -551,4 +565,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
+  
