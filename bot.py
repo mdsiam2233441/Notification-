@@ -1,6 +1,6 @@
 """নতুন রিলিজ নোটিফিকেশন বট।
 চালাতে: pip install "python-telegram-bot[job-queue]>=22.7"
-Environment variable: BOT_TOKEN, ADMIN_ID
+টোকেন ও অ্যাডমিন আইডি: নিচের বক্সে, অথবা BOT_TOKEN ও ADMIN_ID variable
 """
 import asyncio
 import datetime as dt
@@ -20,8 +20,16 @@ from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
-TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+# ================= এখানে আপনার তথ্য বসান =================
+MY_BOT_TOKEN = ""   # উদ্ধৃতি চিহ্নের ভেতরে BotFather থেকে পাওয়া টোকেন
+MY_ADMIN_ID = 0     # 0 মুছে আপনার Telegram আইডি (শুধু সংখ্যা)
+# =========================================================
+
+# হোস্টিংয়ে BOT_TOKEN ও ADMIN_ID variable দিলে সেটাই আগে নেওয়া হবে
+TOKEN = (os.getenv("BOT_TOKEN") or MY_BOT_TOKEN).strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID") or MY_ADMIN_ID)
+if not TOKEN or not ADMIN_ID:
+    raise SystemExit("bot.py ফাইলের ওপরে MY_BOT_TOKEN ও MY_ADMIN_ID বসান।")
 
 db = sqlite3.connect(os.getenv("DB_PATH", "bot.db"))
 db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY)")
