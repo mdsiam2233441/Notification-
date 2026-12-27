@@ -22,8 +22,8 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 # ================= PUT YOUR DETAILS HERE =================
-MY_BOT_TOKEN = "9145349493:AAGnglFoP1lndoCCWjauxdVwlEphM23bBlk"   # token from BotFather, inside the quotes
-MY_ADMIN_ID = 1679134039     # replace 0 with your Telegram ID (numbers only)
+MY_BOT_TOKEN = ""   # token from BotFather, inside the quotes
+MY_ADMIN_ID = 0     # replace 0 with your Telegram ID (numbers only)
 # =========================================================
 
 # BOT_TOKEN and ADMIN_ID variables on the host take priority
@@ -490,6 +490,22 @@ def source_list():
     return text, InlineKeyboardMarkup(keys)
 
 
+lock = asyncio.Lock()
+
+
+async def run_check(bot):
+    async with lock:
+        return await check_site(bot)
+
+
+async def job(context: ContextTypes.DEFAULT_TYPE):
+    print(await run_check(context.bot))
+
+
+async def check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(await run_check(context.bot))
+
+
 async def add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.partition(" ")[2]
     await update.message.reply_text(add_source(text))
@@ -565,4 +581,5 @@ def main():
 
 if __name__ == "__main__":
     main()
-  
+
+     
