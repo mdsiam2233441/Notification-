@@ -3,14 +3,17 @@
 Environment variable: BOT_TOKEN, ADMIN_ID
 """
 import asyncio
+import datetime as dt
 import html
+import json
 import os
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
 
 import httpx
-from urllib.parse import urlparse
+from html.parser import HTMLParser
+from urllib.parse import unquote, urldefrag, urljoin, urlparse
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Forbidden, RetryAfter, TelegramError
@@ -24,11 +27,17 @@ db = sqlite3.connect(os.getenv("DB_PATH", "bot.db"))
 db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY)")
 db.execute("CREATE TABLE IF NOT EXISTS releases (link TEXT PRIMARY KEY, title TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY)")
+db.execute("CREATE TABLE IF NOT EXISTS sources "
+           "(id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT UNIQUE, ott TEXT, lang TEXT)")
 db.commit()
+
+MAX_SEND = 20    # প্রতি চেকে প্রতি লিংক থেকে সর্বোচ্চ নোটিফিকেশন (বাকি পরের চেকে)
+MAX_PAGES = 60   # একটি লিংকের ভেতরে সর্বোচ্চ কতগুলো সিরিয়াল পেজ দেখা হবে
+EPISODE = re.compile(r"(episode|season|\bep[-_]?\d)", re.I)
 
 SITEMAP = os.getenv("SITEMAP_URL", "https://avrcinemax.com/sitemap.xml")
 INTERVAL = int(os.getenv("CHECK_MINUTES", "15")) * 60
-CONTENT = re.compile(r"/(movies?|tv|shows?|series|episodes?|watch)/[^/]+")
+CONTENT = re.compile(r"/(movies?|videos?|tv|shows?|series|episodes?|watch)/[^/]+")
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -74,20 +83,26 @@ def official(url):
     return u.scheme == "https" and (host == "avrcinemax.com" or host.endswith(".avrcinemax.com"))
 
 
+API_IMAGES = {}
+
+
 async def api_links(client):
     """API উত্তর: [{"title": "...", "link": "https://avrcinemax.com/..."}]"""
     r = await client.get(get("api_url"), headers={"Authorization": f"Bearer {get('token')}"})
     r.raise_for_status()
     items = r.json()
+    API_IMAGES.update({i["link"]: i["image"] for i in items if i.get("image")})
     return {i["link"]: i["title"] for i in items if official(i["link"])}
 
 
 async def panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keys = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ লিংক যোগ", callback_data="add", style="success"),
+         InlineKeyboardButton("📋 লিংক তালিকা", callback_data="list", style="primary")],
         [InlineKeyboardButton("🔑 API Token", callback_data="api", style="primary")],
         [InlineKeyboardButton("👤 API Login", callback_data="login", style="success")],
         [InlineKeyboardButton("📊 Status", callback_data="status", style="primary"),
-         InlineKeyboardButton("🗑 Delete", callback_data="clear", style="danger")],
+         InlineKeyboardButton("🗑 API Delete", callback_data="clear", style="danger")],
     ])
     await update.message.reply_text("⚙️ অ্যাডমিন প্যানেল", reply_markup=keys)
 
@@ -97,13 +112,27 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     if q.from_user.id != ADMIN_ID or q.message.chat.type != "private":
         return
-    if q.data == "api":
+    if q.data == "list":
+        text, keys = source_list()
+        await q.message.reply_text(text, reply_markup=keys)
+        return
+    if q.data.startswith("del:"):
+        sid = int(q.data[4:])
+        db.execute("DELETE FROM sources WHERE id=?", (sid,))
+        db.execute("DELETE FROM state WHERE key=?", (f"seeded:{sid}",))
+        db.commit()
+        text, keys = source_list()
+        await q.edit_message_text(text, reply_markup=keys)
+        return
+    if q.data == "add":
+        text = "পাঠান: লিংক | OTT নাম | ভাষা\nযেমন: https://example.com/serials | ZEE5 | Hindi"
+    elif q.data == "api":
         text = "পাঠান: API_URL TOKEN"
     elif q.data == "login":
         text = "পাঠান: LOGIN_URL API_URL ইমেইল পাসওয়ার্ড"
     elif q.data == "clear":
         db.execute("DELETE FROM settings")
-        db.execute("DELETE FROM state")
+        db.execute("DELETE FROM state WHERE key='seeded'")
         db.commit()
         text = "API সেটিং মুছে ফেলা হয়েছে।"
     else:
@@ -114,6 +143,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     step = context.user_data.pop("step", None)
+    if step == "add":
+        await update.message.reply_text(add_source(update.message.text))
+        return
     if step not in ("api", "login"):
         return
     parts = update.message.text.split(maxsplit=3)
@@ -135,7 +167,7 @@ async def admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await say("❌ ফরম্যাট বা ডোমেইন ভুল। আবার বাটন চাপুন।")
         return
-    db.execute("DELETE FROM state")
+    db.execute("DELETE FROM state WHERE key='seeded'")
     db.commit()
     await say("✅ সেভ হয়েছে। /check দিয়ে পরীক্ষা করুন।")
 
@@ -162,12 +194,165 @@ def meta(page, name):
     return ""
 
 
-async def broadcast(bot, title, link):
+class Anchors(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hrefs = []
+
+    def handle_starttag(self, tag, attrs):
+        href = dict(attrs).get("href")
+        if tag == "a" and href:
+            self.hrefs.append(href)
+
+
+def page_links(page, base):
+    """পেজের একই ডোমেইনের সব লিংক"""
+    parser = Anchors()
+    parser.feed(page)
+    host = urlparse(base).hostname
+    links = (urldefrag(urljoin(base, h))[0] for h in parser.hrefs)
+    return list(dict.fromkeys(u for u in links if urlparse(u).hostname == host))
+
+
+async def source_links(client, url):
+    """সাইটম্যাপ, RSS/Atom অথবা সাধারণ ওয়েব পেজ থেকে লিংক বের করা"""
+    r = await client.get(url)
+    r.raise_for_status()
+    head = r.content.lstrip()[:500].lower()
+    if any(tag in head for tag in (b"<?xml", b"<urlset", b"<sitemapindex", b"<rss", b"<feed")):
+        root = ET.fromstring(r.content)
+        if root.tag.endswith("rss"):
+            return [e.text.strip() for e in root.findall("./channel/item/link") if e.text]
+        if root.tag.endswith("feed"):
+            return [e.get("href") for e in root.findall("./{*}entry/{*}link") if e.get("href")]
+        return await fetch_links(client, url)
+
+    base = str(r.url)
+    path = urlparse(base).path.rstrip("/")
+
+    def wanted(link):
+        p = urlparse(link).path.rstrip("/")
+        if p == path:
+            return False
+        under = bool(path) and p.startswith(path + "/")
+        return under or bool(CONTENT.search(p) or EPISODE.search(p))
+
+    first = [u for u in page_links(r.text, base) if wanted(u)]
+    found = list(first)
+    # প্রতিটি সিরিয়াল পেজের ভেতরের এপিসোড লিংক
+    for link in [u for u in first if not EPISODE.search(urlparse(u).path)][:MAX_PAGES]:
+        try:
+            page = await client.get(link)
+            page.raise_for_status()
+        except httpx.HTTPError:
+            continue
+        found += [u for u in page_links(page.text, str(page.url))
+                  if EPISODE.search(urlparse(u).path)]
+        await asyncio.sleep(0.3)
+    return list(dict.fromkeys(found))
+
+
+def json_ld(page):
+    """পেজের JSON-LD থেকে সব অবজেক্ট"""
+    stack = []
+    for block in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
+        try:
+            stack.append(json.loads(block))
+        except ValueError:
+            pass
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack += item
+        elif isinstance(item, dict):
+            yield item
+            stack += item.values()
+
+
+def first_text(value):
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    if isinstance(value, dict):
+        value = value.get("name", "")
+    return html.unescape(str(value)).strip() if value not in (None, "") else ""
+
+
+def number(kind, *texts):
+    pattern = {"episode": r"(?:episode|\bep)[\s._-]*#?(\d+)",
+               "season": r"(?:season|\bs)[\s._-]*(\d+)"}[kind]
+    for text in texts:
+        found = re.search(pattern, text, re.I)
+        if found:
+            return found.group(1)
+    return ""
+
+
+def details(page, link, ott, lang, title=""):
+    info = dict.fromkeys(("serial", "name", "episode", "season", "ott", "lang", "date", "day"), "")
+    info["ott"], info["lang"] = ott, lang
+    # JavaScript সাইট সব লিংকে হোমপেজের তথ্য দেয় — সেটা বাদ
+    home = meta(page, "url")
+    if home and urlparse(home).path in ("", "/") and urlparse(link).path not in ("", "/"):
+        page = ""
+    kinds = ("TVEpisode", "Episode", "Movie", "VideoObject", "TVSeries")
+    objects = [o for o in json_ld(page) if first_text(o.get("@type")) in kinds]
+    objects.sort(key=lambda o: kinds.index(first_text(o["@type"])))
+    data = objects[0] if objects else {}
+
+    heading = title or meta(page, "title") or first_text(data.get("name"))
+    if not heading:
+        heading = unquote(link.rstrip("/").split("/")[-1]).split("--")[0].replace("-", " ").title()
+    thumb = data.get("thumbnailUrl") or data.get("image")
+    if isinstance(thumb, list):
+        thumb = thumb[0] if thumb else ""
+    if isinstance(thumb, dict):
+        thumb = thumb.get("url", "")
+    thumb = meta(page, "image") or (thumb if isinstance(thumb, str) else "")
+    info["image"] = urljoin(link, thumb) if thumb else ""
+    season = data.get("partOfSeason")
+    season = season if isinstance(season, dict) else {}
+    info["serial"] = (first_text(data.get("partOfSeries") or season.get("partOfSeries"))
+                      or re.split(r"\s*(?:\||season\b|episode\b|\bs\d+\b)", heading, flags=re.I)[0].strip(" -:")
+                      or heading)
+    info["name"] = first_text(data.get("name")) or heading
+    info["episode"] = first_text(data.get("episodeNumber")) or number("episode", heading, link)
+    info["season"] = first_text(season.get("seasonNumber")) or number("season", heading, link)
+    info["lang"] = lang or first_text(data.get("inLanguage"))
+    raw = first_text(data.get("datePublished") or data.get("uploadDate"))
+    try:
+        date = dt.date.fromisoformat(raw[:10])
+        info["date"], info["day"] = date.strftime("%d-%m-%Y"), date.strftime("%A")
+    except ValueError:
+        pass
+    return info
+
+
+def message(info, link):
+    v = {k: val[:90] or "N/A" for k, val in info.items()}
+    return (
+        "⚡ #First_On_avrcinemax.com #New Episodes\n\n"
+        f"Serial Name: {v['serial']}\n"
+        f"Episode Name: {v['name']}\n"
+        f"Episode Number: {v['episode']}\n"
+        f"Season Number: {v['season']}\n"
+        f"From OTT: {v['ott']}\n"
+        f"Language: {v['lang']}\n"
+        f"Release Date: {v['date']}\n"
+        f"Release Day: {v['day']}\n\n"
+        f"Link: {link}\n\n"
+        "Thanks For Using Notification Bot 🔥"
+    )
+
+
+async def broadcast(bot, text, link, image=""):
     button = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Watch Now", url=link, style="success")]])
     for (chat_id,) in db.execute("SELECT id FROM users").fetchall():
         for _ in range(2):
             try:
-                await bot.send_message(chat_id, f"🆕 নতুন রিলিজ\n\n🎬 {title}", reply_markup=button)
+                if image:
+                    await bot.send_photo(chat_id, image, caption=text, reply_markup=button)
+                else:
+                    await bot.send_message(chat_id, text, reply_markup=button)
             except RetryAfter as e:
                 wait = e.retry_after
                 await asyncio.sleep(getattr(wait, "total_seconds", lambda: wait)() + 1)
@@ -177,36 +362,94 @@ async def broadcast(bot, title, link):
                 db.commit()
             except TelegramError as e:
                 print(chat_id, e)
+                if image:  # ছবি না গেলে শুধু লেখা পাঠানো হবে
+                    image = ""
+                    continue
             break
         await asyncio.sleep(0.05)
 
 
+def order(entry):
+    info = entry[1]
+    return (info["serial"].lower(), int(info["season"]) if info["season"].isdigit() else 0,
+            int(info["episode"]) if info["episode"].isdigit() else 0)
+
+
+async def process(bot, client, key, links, ott, lang, titles, sid=None):
+    """নতুন লিংক বের করে সিরিয়াল → সিজন → এপিসোড অনুযায়ী পাঠানো"""
+    if not links:
+        return "কোনো লিংক পাওয়া যায়নি।"
+    seen = {row[0] for row in db.execute("SELECT link FROM releases")}
+    fresh = [u for u in dict.fromkeys(links) if u not in seen]
+    if not db.execute("SELECT 1 FROM state WHERE key=?", (key,)).fetchone():
+        db.executemany("INSERT OR IGNORE INTO releases VALUES (?, ?)",
+                       [(u, u.rstrip("/").split("/")[-1]) for u in fresh])
+        db.execute("INSERT INTO state VALUES (?)", (key,))
+        db.commit()
+        return f"প্রথম চেক: {len(fresh)} টি পুরনো লিংক সেভ হয়েছে।"
+    batch = []
+    for link in fresh[:MAX_SEND]:
+        try:
+            r = await client.get(link)
+            page = r.raise_for_status().text
+        except httpx.HTTPError as e:
+            print(link, e)  # পরের চেকে আবার চেষ্টা হবে
+            continue
+        info = details(page, link, ott, lang, titles.get(link, ""))
+        if sid is None:
+            info["image"] = API_IMAGES.get(link) or info["image"]
+        batch.append((link, info))
+    for link, info in sorted(batch, key=order):
+        await broadcast(bot, message(info, link), link, info["image"])
+        db.execute("INSERT OR IGNORE INTO releases VALUES (?, ?)", (link, f"{info['serial']} - {info['name']}"))
+        db.commit()
+    return f"মোট {len(links)}, নতুন {len(fresh)}, পাঠানো {len(batch)}"
+
+
 async def check_site(bot):
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-        titles = await api_links(client) if get("token") else {}
-        links = list(titles) if get("token") else await fetch_links(client, SITEMAP)
-        if not links:
-            return "কোনো মুভি/এপিসোড লিংক পাওয়া যায়নি।"
-        first_run = not db.execute("SELECT 1 FROM state WHERE key='seeded'").fetchone()
-        seen = {row[0] for row in db.execute("SELECT link FROM releases")}
-        fresh = [u for u in dict.fromkeys(links) if u not in seen]
-        if first_run:  # পুরনো কনটেন্ট পাঠানো হবে না
-            db.executemany("INSERT OR IGNORE INTO releases VALUES (?, ?)",
-                           [(u, u.rstrip("/").split("/")[-1]) for u in fresh])
-            db.execute("INSERT INTO state VALUES ('seeded')")
-            db.commit()
-            return f"প্রথম চেক: {len(fresh)} টি পুরনো লিংক সেভ হয়েছে।"
-        for link in fresh[:10]:
-            title = titles.get(link)
-            if not title:
-                page = (await client.get(link)).raise_for_status().text
-                title = meta(page, "title")
-                if not title or title.startswith("AVR Cinemax"):
-                    title = link.rstrip("/").split("/")[-1].replace("-", " ").title()
-            await broadcast(bot, title, link)
-            db.execute("INSERT OR IGNORE INTO releases VALUES (?, ?)", (link, title))
-            db.commit()
-        return f"মোট লিংক {len(links)}, নতুন {len(fresh)}"
+    report = []
+    headers = {"User-Agent": "Mozilla/5.0 (NotificationBot)"}
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as client:
+        jobs = [(None, "seeded", None, "AVR Cinemax", "")]
+        jobs += [(url, f"seeded:{i}", i, ott, lang) for i, url, ott, lang
+                 in db.execute("SELECT id, url, ott, lang FROM sources").fetchall()]
+        for url, key, sid, ott, lang in jobs:
+            name = f"#{sid} {ott}" if sid else "মূল সাইট"
+            try:
+                titles = {}
+                if url:
+                    links = await source_links(client, url)
+                elif get("token"):
+                    titles = await api_links(client)
+                    links = list(titles)
+                else:
+                    links = await fetch_links(client, SITEMAP)
+                report.append(f"{name}: {await process(bot, client, key, links, ott, lang, titles, sid)}")
+            except (httpx.HTTPError, httpx.InvalidURL, ET.ParseError, ValueError, KeyError, TypeError) as e:
+                report.append(f"{name}: চেক ব্যর্থ ({e})"[:300])
+    return "\n".join(report)[:4000]
+
+
+def add_source(text):
+    """ফরম্যাট: লিংক | OTT নাম | ভাষা"""
+    url, ott, lang = ([p.strip() for p in text.split("|")] + ["", ""])[:3]
+    u = urlparse(url)
+    if u.scheme != "https" or not u.hostname or " " in url:
+        return "❌ https:// দিয়ে শুরু হওয়া সঠিক লিংক দিন।"
+    ott = ott or u.hostname.removeprefix("www.")
+    cur = db.execute("INSERT OR IGNORE INTO sources (url, ott, lang) VALUES (?, ?, ?)", (url, ott, lang))
+    db.commit()
+    if not cur.rowcount:
+        return "এই লিংক আগেই যোগ করা আছে।"
+    return "✅ লিংক যোগ হয়েছে। এখনই /check দিন, যাতে পুরনো এপিসোডগুলো সেভ হয়ে যায়।"
+
+
+def source_list():
+    rows = db.execute("SELECT id, url, ott FROM sources").fetchall()
+    text = "\n".join(f"#{i} {ott}\n{url}" for i, url, ott in rows)[:4000] or "কোনো লিংক যোগ করা নেই।"
+    keys = [[InlineKeyboardButton(f"🗑 মুছুন #{i} {ott}"[:60], callback_data=f"del:{i}", style="danger")]
+            for i, url, ott in rows]
+    return text, InlineKeyboardMarkup(keys)
 
 
 lock = asyncio.Lock()
@@ -214,10 +457,7 @@ lock = asyncio.Lock()
 
 async def run_check(bot):
     async with lock:
-        try:
-            return await check_site(bot)
-        except (httpx.HTTPError, httpx.InvalidURL, ET.ParseError, ValueError) as e:
-            return f"চেক ব্যর্থ: {e}"
+        return await check_site(bot)
 
 
 async def job(context: ContextTypes.DEFAULT_TYPE):
@@ -228,6 +468,61 @@ async def check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(await run_check(context.bot))
 
 
+async def add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.partition(" ")[2]
+    await update.message.reply_text(add_source(text))
+
+
+async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """হাতে নোটিফিকেশন পাঠানো"""
+    msg = update.message
+    raw = msg.text or msg.caption or ""
+    parts = [p.strip() for p in raw.partition(" ")[2].split("|")]
+    image = msg.photo[-1].file_id if msg.photo else ""
+    if len(parts) == 9:
+        image = parts.pop() or image
+    try:
+        link, serial, name, episode, season, ott, lang, date = parts
+        day = dt.datetime.strptime(date, "%d-%m-%Y")
+        if urlparse(link).scheme != "https":
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            "ফরম্যাট:\n/post লিংক | সিরিয়াল | এপিসোডের নাম | এপিসোড | সিজন | OTT | ভাষা | দিন-মাস-বছর")
+        return
+    info = dict(serial=serial, name=name, episode=episode, season=season, ott=ott,
+                lang=lang, date=date, day=day.strftime("%A"))
+    async with lock:
+        await broadcast(context.bot, message(info, link), link, image)
+        db.execute("INSERT OR REPLACE INTO releases VALUES (?, ?)", (link, f"{serial} - {name}"))
+        db.commit()
+    await update.message.reply_text("✅ পাঠানো হয়েছে।")
+
+
+async def preview(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/preview লিংক — শুধু অ্যাডমিন নমুনা দেখবে"""
+    if not context.args or urlparse(context.args[0]).scheme != "https":
+        await update.message.reply_text("ব্যবহার: /preview https://...")
+        return
+    link = context.args[0]
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            page = (await client.get(link)).raise_for_status().text
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        await update.message.reply_text(f"পেজ খোলা যায়নি: {e}"[:500])
+        return
+    ott = urlparse(link).hostname.removeprefix("www.")
+    info = details(page, link, ott, "")
+    text = message(info, link)
+    if info["image"]:
+        try:
+            await update.message.reply_photo(info["image"], caption=text)
+            return
+        except TelegramError as e:
+            print(e)
+    await update.message.reply_text(text)
+
+
 def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
@@ -236,6 +531,10 @@ def main():
     app.add_handler(CommandHandler("check", check, filters.User(ADMIN_ID)))
     admin = filters.User(ADMIN_ID) & filters.ChatType.PRIVATE
     app.add_handler(CommandHandler("panel", panel, admin))
+    app.add_handler(CommandHandler("add", add, admin))
+    app.add_handler(CommandHandler("post", post, admin))
+    app.add_handler(MessageHandler(admin & filters.PHOTO & filters.CaptionRegex(r"^/post\b"), post))
+    app.add_handler(CommandHandler("preview", preview, admin))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(admin & filters.TEXT & ~filters.COMMAND, admin_input))
     app.job_queue.run_repeating(job, interval=INTERVAL, first=10)
@@ -245,4 +544,3 @@ def main():
 if __name__ == "__main__":
     main()
 
-    
