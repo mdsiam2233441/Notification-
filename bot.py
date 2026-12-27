@@ -1,6 +1,6 @@
-"""নতুন রিলিজ নোটিফিকেশন বট।
-চালাতে: pip install "python-telegram-bot[job-queue]>=22.7"
-টোকেন ও অ্যাডমিন আইডি: নিচের বক্সে, অথবা BOT_TOKEN ও ADMIN_ID variable
+"""New release notification bot.
+Run: pip install "python-telegram-bot[job-queue]>=22.7"
+Token and admin ID: in the box below, or the BOT_TOKEN and ADMIN_ID variables
 """
 import asyncio
 import datetime as dt
@@ -20,16 +20,16 @@ from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
-# ================= এখানে আপনার তথ্য বসান =================
-MY_BOT_TOKEN = ""   # উদ্ধৃতি চিহ্নের ভেতরে BotFather থেকে পাওয়া টোকেন
-MY_ADMIN_ID = 0     # 0 মুছে আপনার Telegram আইডি (শুধু সংখ্যা)
+# ================= PUT YOUR DETAILS HERE =================
+MY_BOT_TOKEN = "9145349493:AAGnglFoP1lndoCCWjauxdVwlEphM23bBlk"   # token from BotFather, inside the quotes
+MY_ADMIN_ID = 1679134039     # replace 0 with your Telegram ID (numbers only)
 # =========================================================
 
-# হোস্টিংয়ে BOT_TOKEN ও ADMIN_ID variable দিলে সেটাই আগে নেওয়া হবে
+# BOT_TOKEN and ADMIN_ID variables on the host take priority
 TOKEN = (os.getenv("BOT_TOKEN") or MY_BOT_TOKEN).strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID") or MY_ADMIN_ID)
 if not TOKEN or not ADMIN_ID:
-    raise SystemExit("bot.py ফাইলের ওপরে MY_BOT_TOKEN ও MY_ADMIN_ID বসান।")
+    raise SystemExit("Set MY_BOT_TOKEN and MY_ADMIN_ID at the top of bot.py.")
 
 db = sqlite3.connect(os.getenv("DB_PATH", "bot.db"))
 db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY)")
@@ -39,8 +39,8 @@ db.execute("CREATE TABLE IF NOT EXISTS sources "
            "(id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT UNIQUE, ott TEXT, lang TEXT)")
 db.commit()
 
-MAX_SEND = 20    # প্রতি চেকে প্রতি লিংক থেকে সর্বোচ্চ নোটিফিকেশন (বাকি পরের চেকে)
-MAX_PAGES = 60   # একটি লিংকের ভেতরে সর্বোচ্চ কতগুলো সিরিয়াল পেজ দেখা হবে
+MAX_SEND = 20    # max notifications per source per check (the rest go next time)
+MAX_PAGES = 60   # max serial pages opened inside one link
 EPISODE = re.compile(r"(episode|season|\bep[-_]?\d)", re.I)
 
 SITEMAP = os.getenv("SITEMAP_URL", "https://avrcinemax.com/sitemap.xml")
@@ -52,21 +52,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db.execute("INSERT OR IGNORE INTO users VALUES (?)", (update.effective_chat.id,))
     db.commit()
     await update.message.reply_text(
-        "✅ নোটিফিকেশন চালু হয়েছে।\n/latest - সাম্প্রতিক রিলিজ\n/stop - বন্ধ করুন"
+        "✅ Notifications turned on.\n/latest - Recent releases\n/stop - Turn off"
     )
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db.execute("DELETE FROM users WHERE id=?", (update.effective_chat.id,))
     db.commit()
-    await update.message.reply_text("🔕 নোটিফিকেশন বন্ধ হয়েছে।")
+    await update.message.reply_text("🔕 Notifications turned off.")
 
 
 async def latest(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = db.execute(
         "SELECT title, link FROM releases ORDER BY rowid DESC LIMIT 10"
     ).fetchall()
-    text = "\n\n".join(f"🎬 {t}\n{l}" for t, l in rows) or "এখনো কোনো রিলিজ নেই।"
+    text = "\n\n".join(f"🎬 {t}\n{l}" for t, l in rows) or "No releases yet."
     await update.message.reply_text(text)
 
 
@@ -85,7 +85,7 @@ def put(key, value):
 
 
 def official(url):
-    """টোকেন/পাসওয়ার্ড শুধু অফিসিয়াল ডোমেইনে যাবে"""
+    """The token/password is sent only to the official domain"""
     u = urlparse(url)
     host = u.hostname or ""
     return u.scheme == "https" and (host == "avrcinemax.com" or host.endswith(".avrcinemax.com"))
@@ -95,7 +95,7 @@ API_IMAGES = {}
 
 
 async def api_links(client):
-    """API উত্তর: [{"title": "...", "link": "https://avrcinemax.com/..."}]"""
+    """API response: [{"title": "...", "link": "https://avrcinemax.com/..."}]"""
     r = await client.get(get("api_url"), headers={"Authorization": f"Bearer {get('token')}"})
     r.raise_for_status()
     items = r.json()
@@ -105,14 +105,14 @@ async def api_links(client):
 
 async def panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keys = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ লিংক যোগ", callback_data="add", style="success"),
-         InlineKeyboardButton("📋 লিংক তালিকা", callback_data="list", style="primary")],
+        [InlineKeyboardButton("➕ Add Link", callback_data="add", style="success"),
+         InlineKeyboardButton("📋 Link List", callback_data="list", style="primary")],
         [InlineKeyboardButton("🔑 API Token", callback_data="api", style="primary")],
         [InlineKeyboardButton("👤 API Login", callback_data="login", style="success")],
         [InlineKeyboardButton("📊 Status", callback_data="status", style="primary"),
          InlineKeyboardButton("🗑 API Delete", callback_data="clear", style="danger")],
     ])
-    await update.message.reply_text("⚙️ অ্যাডমিন প্যানেল", reply_markup=keys)
+    await update.message.reply_text("⚙️ Admin Panel", reply_markup=keys)
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -133,18 +133,18 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(text, reply_markup=keys)
         return
     if q.data == "add":
-        text = "পাঠান: লিংক | OTT নাম | ভাষা\nযেমন: https://example.com/serials | ZEE5 | Hindi"
+        text = "Send: LINK | OTT name | Language\nExample: https://example.com/serials | ZEE5 | Hindi"
     elif q.data == "api":
-        text = "পাঠান: API_URL TOKEN"
+        text = "Send: API_URL TOKEN"
     elif q.data == "login":
-        text = "পাঠান: LOGIN_URL API_URL ইমেইল পাসওয়ার্ড"
+        text = "Send: LOGIN_URL API_URL EMAIL PASSWORD"
     elif q.data == "clear":
         db.execute("DELETE FROM settings")
         db.execute("DELETE FROM state WHERE key='seeded'")
         db.commit()
-        text = "API সেটিং মুছে ফেলা হয়েছে।"
+        text = "API settings deleted."
     else:
-        text = "✅ API সেট আছে" if get("token") else "sitemap মোডে চলছে"
+        text = "✅ API is set" if get("token") else "Running in sitemap mode"
     context.user_data["step"] = q.data
     await q.message.reply_text(text)
 
@@ -157,7 +157,7 @@ async def admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step not in ("api", "login"):
         return
     parts = update.message.text.split(maxsplit=3)
-    await update.message.delete()  # গোপন তথ্য চ্যাট থেকে সরানো
+    await update.message.delete()  # remove secrets from the chat
     say = update.effective_chat.send_message
     if step == "api" and len(parts) == 2 and official(parts[0]):
         put("api_url", parts[0])
@@ -168,16 +168,16 @@ async def admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 r = await client.post(parts[0], json={"email": parts[2], "password": parts[3]})
                 token = r.raise_for_status().json()["token"]
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            await say("❌ লগইন হয়নি। API ডকুমেন্ট মিলিয়ে দেখুন।")
+            await say("❌ Login failed. Check the API documentation.")
             return
         put("api_url", parts[1])
-        put("token", token)  # পাসওয়ার্ড সেভ হয় না
+        put("token", token)  # the password is not saved
     else:
-        await say("❌ ফরম্যাট বা ডোমেইন ভুল। আবার বাটন চাপুন।")
+        await say("❌ Wrong format or domain. Press the button again.")
         return
     db.execute("DELETE FROM state WHERE key='seeded'")
     db.commit()
-    await say("✅ সেভ হয়েছে। /check দিয়ে পরীক্ষা করুন।")
+    await say("✅ Saved. Test with /check.")
 
 
 async def fetch_links(client, url, depth=0):
@@ -214,7 +214,7 @@ class Anchors(HTMLParser):
 
 
 def page_links(page, base):
-    """পেজের একই ডোমেইনের সব লিংক"""
+    """All links on the page from the same domain"""
     parser = Anchors()
     parser.feed(page)
     host = urlparse(base).hostname
@@ -223,7 +223,7 @@ def page_links(page, base):
 
 
 async def source_links(client, url):
-    """সাইটম্যাপ, RSS/Atom অথবা সাধারণ ওয়েব পেজ থেকে লিংক বের করা"""
+    """Get links from a sitemap, RSS/Atom or a normal web page"""
     r = await client.get(url)
     r.raise_for_status()
     head = r.content.lstrip()[:500].lower()
@@ -247,7 +247,7 @@ async def source_links(client, url):
 
     first = [u for u in page_links(r.text, base) if wanted(u)]
     found = list(first)
-    # প্রতিটি সিরিয়াল পেজের ভেতরের এপিসোড লিংক
+    # episode links inside each serial page
     for link in [u for u in first if not EPISODE.search(urlparse(u).path)][:MAX_PAGES]:
         try:
             page = await client.get(link)
@@ -261,7 +261,7 @@ async def source_links(client, url):
 
 
 def json_ld(page):
-    """পেজের JSON-LD থেকে সব অবজেক্ট"""
+    """All objects from the page's JSON-LD"""
     stack = []
     for block in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
         try:
@@ -298,7 +298,7 @@ def number(kind, *texts):
 def details(page, link, ott, lang, title=""):
     info = dict.fromkeys(("serial", "name", "episode", "season", "ott", "lang", "date", "day"), "")
     info["ott"], info["lang"] = ott, lang
-    # JavaScript সাইট সব লিংকে হোমপেজের তথ্য দেয় — সেটা বাদ
+    # JavaScript sites return homepage details for every link, so skip them
     home = meta(page, "url")
     if home and urlparse(home).path in ("", "/") and urlparse(link).path not in ("", "/"):
         page = ""
@@ -370,7 +370,7 @@ async def broadcast(bot, text, link, image=""):
                 db.commit()
             except TelegramError as e:
                 print(chat_id, e)
-                if image:  # ছবি না গেলে শুধু লেখা পাঠানো হবে
+                if image:  # if the image fails, send text only
                     image = ""
                     continue
             break
@@ -384,9 +384,9 @@ def order(entry):
 
 
 async def process(bot, client, key, links, ott, lang, titles, sid=None):
-    """নতুন লিংক বের করে সিরিয়াল → সিজন → এপিসোড অনুযায়ী পাঠানো"""
+    """Find new links and send them by serial, season, episode"""
     if not links:
-        return "কোনো লিংক পাওয়া যায়নি।"
+        return "No links found."
     seen = {row[0] for row in db.execute("SELECT link FROM releases")}
     fresh = [u for u in dict.fromkeys(links) if u not in seen]
     if not db.execute("SELECT 1 FROM state WHERE key=?", (key,)).fetchone():
@@ -394,14 +394,14 @@ async def process(bot, client, key, links, ott, lang, titles, sid=None):
                        [(u, u.rstrip("/").split("/")[-1]) for u in fresh])
         db.execute("INSERT INTO state VALUES (?)", (key,))
         db.commit()
-        return f"প্রথম চেক: {len(fresh)} টি পুরনো লিংক সেভ হয়েছে।"
+        return f"First check: saved {len(fresh)} old links."
     batch = []
     for link in fresh[:MAX_SEND]:
         try:
             r = await client.get(link)
             page = r.raise_for_status().text
         except httpx.HTTPError as e:
-            print(link, e)  # পরের চেকে আবার চেষ্টা হবে
+            print(link, e)  # will retry on the next check
             continue
         info = details(page, link, ott, lang, titles.get(link, ""))
         if sid is None:
@@ -411,7 +411,7 @@ async def process(bot, client, key, links, ott, lang, titles, sid=None):
         await broadcast(bot, message(info, link), link, info["image"])
         db.execute("INSERT OR IGNORE INTO releases VALUES (?, ?)", (link, f"{info['serial']} - {info['name']}"))
         db.commit()
-    return f"মোট {len(links)}, নতুন {len(fresh)}, পাঠানো {len(batch)}"
+    return f"Total {len(links)}, new {len(fresh)}, sent {len(batch)}"
 
 
 async def check_site(bot):
@@ -422,7 +422,7 @@ async def check_site(bot):
         jobs += [(url, f"seeded:{i}", i, ott, lang) for i, url, ott, lang
                  in db.execute("SELECT id, url, ott, lang FROM sources").fetchall()]
         for url, key, sid, ott, lang in jobs:
-            name = f"#{sid} {ott}" if sid else "মূল সাইট"
+            name = f"#{sid} {ott}" if sid else "Main site"
             try:
                 titles = {}
                 if url:
@@ -434,28 +434,28 @@ async def check_site(bot):
                     links = await fetch_links(client, SITEMAP)
                 report.append(f"{name}: {await process(bot, client, key, links, ott, lang, titles, sid)}")
             except (httpx.HTTPError, httpx.InvalidURL, ET.ParseError, ValueError, KeyError, TypeError) as e:
-                report.append(f"{name}: চেক ব্যর্থ ({e})"[:300])
+                report.append(f"{name}: check failed ({e})"[:300])
     return "\n".join(report)[:4000]
 
 
 def add_source(text):
-    """ফরম্যাট: লিংক | OTT নাম | ভাষা"""
+    """Format: LINK | OTT name | Language"""
     url, ott, lang = ([p.strip() for p in text.split("|")] + ["", ""])[:3]
     u = urlparse(url)
     if u.scheme != "https" or not u.hostname or " " in url:
-        return "❌ https:// দিয়ে শুরু হওয়া সঠিক লিংক দিন।"
+        return "❌ Send a valid link starting with https://"
     ott = ott or u.hostname.removeprefix("www.")
     cur = db.execute("INSERT OR IGNORE INTO sources (url, ott, lang) VALUES (?, ?, ?)", (url, ott, lang))
     db.commit()
     if not cur.rowcount:
-        return "এই লিংক আগেই যোগ করা আছে।"
-    return "✅ লিংক যোগ হয়েছে। এখনই /check দিন, যাতে পুরনো এপিসোডগুলো সেভ হয়ে যায়।"
+        return "This link is already added."
+    return "✅ Link added. Send /check now so old episodes get saved."
 
 
 def source_list():
     rows = db.execute("SELECT id, url, ott FROM sources").fetchall()
-    text = "\n".join(f"#{i} {ott}\n{url}" for i, url, ott in rows)[:4000] or "কোনো লিংক যোগ করা নেই।"
-    keys = [[InlineKeyboardButton(f"🗑 মুছুন #{i} {ott}"[:60], callback_data=f"del:{i}", style="danger")]
+    text = "\n".join(f"#{i} {ott}\n{url}" for i, url, ott in rows)[:4000] or "No links added."
+    keys = [[InlineKeyboardButton(f"🗑 Delete #{i} {ott}"[:60], callback_data=f"del:{i}", style="danger")]
             for i, url, ott in rows]
     return text, InlineKeyboardMarkup(keys)
 
@@ -482,7 +482,7 @@ async def add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """হাতে নোটিফিকেশন পাঠানো"""
+    """Send a notification manually"""
     msg = update.message
     raw = msg.text or msg.caption or ""
     parts = [p.strip() for p in raw.partition(" ")[2].split("|")]
@@ -496,7 +496,7 @@ async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
             raise ValueError
     except ValueError:
         await update.message.reply_text(
-            "ফরম্যাট:\n/post লিংক | সিরিয়াল | এপিসোডের নাম | এপিসোড | সিজন | OTT | ভাষা | দিন-মাস-বছর")
+            "Format:\n/post LINK | Serial | Episode name | Episode | Season | OTT | Language | DD-MM-YYYY")
         return
     info = dict(serial=serial, name=name, episode=episode, season=season, ott=ott,
                 lang=lang, date=date, day=day.strftime("%A"))
@@ -504,20 +504,20 @@ async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await broadcast(context.bot, message(info, link), link, image)
         db.execute("INSERT OR REPLACE INTO releases VALUES (?, ?)", (link, f"{serial} - {name}"))
         db.commit()
-    await update.message.reply_text("✅ পাঠানো হয়েছে।")
+    await update.message.reply_text("✅ Sent.")
 
 
 async def preview(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/preview লিংক — শুধু অ্যাডমিন নমুনা দেখবে"""
+    """/preview LINK: only the admin sees the sample"""
     if not context.args or urlparse(context.args[0]).scheme != "https":
-        await update.message.reply_text("ব্যবহার: /preview https://...")
+        await update.message.reply_text("Usage: /preview https://...")
         return
     link = context.args[0]
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
             page = (await client.get(link)).raise_for_status().text
     except (httpx.HTTPError, httpx.InvalidURL) as e:
-        await update.message.reply_text(f"পেজ খোলা যায়নি: {e}"[:500])
+        await update.message.reply_text(f"Could not open the page: {e}"[:500])
         return
     ott = urlparse(link).hostname.removeprefix("www.")
     info = details(page, link, ott, "")
