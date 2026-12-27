@@ -22,8 +22,8 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 # ================= PUT YOUR DETAILS HERE =================
-MY_BOT_TOKEN = ""   # token from BotFather, inside the quotes
-MY_ADMIN_ID = 0     # replace 0 with your Telegram ID (numbers only)
+MY_BOT_TOKEN = "9145349493:AAGnglFoP1lndoCCWjauxdVwlEphM23bBlk"   # token from BotFather, inside the quotes
+MY_ADMIN_ID = 1679134039     # replace 0 with your Telegram ID (numbers only)
 # =========================================================
 
 # BOT_TOKEN and ADMIN_ID variables on the host take priority
